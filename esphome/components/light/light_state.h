@@ -402,6 +402,8 @@ class LightState : public EntityBase, public Component {
   LightOutput *output_;
   /// The currently active transformer for this light (transition/flash).
   std::unique_ptr<LightTransformer> transformer_{nullptr};
+  /// Keeps the loop running continuously while a transition or effect steps; see loop().
+  HighFrequencyLoopRequester high_freq_;
 #ifdef USE_LIGHT_EFFECTS
   /// List of effects for this light.
   ConstVector<LightEffect *> effects_;

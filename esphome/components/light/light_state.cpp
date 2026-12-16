@@ -141,6 +141,9 @@ void LightState::dump_config() {
 }
 void LightState::loop() {
   this->apply_effect_and_transformer_();
+  // While a transition or effect is stepping, run the loop as fast as possible instead of at the
+  // 60 Hz idle rate, so a ramp gets a frame per output frame instead of one per 16 ms.
+  this->high_freq_.set(this->is_transformer_active() || this->get_active_effect_() != nullptr);
   this->write_if_pending_();
 }
 
