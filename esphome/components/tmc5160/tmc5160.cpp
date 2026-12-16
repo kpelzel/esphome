@@ -1,9 +1,10 @@
 #include "tmc5160.h"
-#include "esphome/core/log.h"
 
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+
+#include "esphome/core/log.h"
 
 namespace esphome::tmc5160 {
 
@@ -25,7 +26,23 @@ static constexpr uint32_t VSTOP_NATIVE = 10;
 
 // Position mode, full run current, no standstill reduction.
 static constexpr uint32_t RAMPMODE_POSITION = 0x00;
-static constexpr uint32_t IHOLD_IRUN_FULL = 0x00081F1F;
+
+// Sense input peak threshold (V_FS) at full GLOBALSCALER, per the datasheet
+// electrical characteristics; I_rms = V_FS / sqrt(2) / R_sense * (CS + 1) / 32.
+static constexpr float SENSE_THRESHOLD_V = 0.325f;
+
+// en_pwm_mode: StealthChop below TPWMTHRS, spreadCycle above it.
+static constexpr uint32_t GCONF_PWM_MODE = 0x00000004;
+
+// TOFF=3, HSTRT=3, HEND=1, TBL=2, MRES=0 (256 microsteps). Clearing TOFF
+// (bits 3:0) in the derived value below switches the outputs off.
+static constexpr uint32_t CHOPCONF_DEFAULT = 0x000100C3;
+static constexpr uint32_t CHOPCONF_OUTPUTS_OFF = CHOPCONF_DEFAULT & ~0xFU;
+
+uint32_t TMC5160::current_scale_(float rms) const {
+  const long cs = std::lround(rms * M_SQRT2 * this->rsense_ * 32.0f / SENSE_THRESHOLD_V) - 1;
+  return static_cast<uint32_t>(std::clamp<long>(cs, 0, 31));
+}
 
 void TMC5160::write_reg_(uint8_t address, uint32_t value) {
   std::array<uint8_t, 5> data{
@@ -33,16 +50,15 @@ void TMC5160::write_reg_(uint8_t address, uint32_t value) {
       static_cast<uint8_t>(value >> 8),     static_cast<uint8_t>(value),
   };
 
-  ESP_LOGD(TAG, "WRITE reg 0x%02X: %02X %02X %02X %02X %02X", address, data[0], data[1], data[2], data[3], data[4]);
+  ESP_LOGV(TAG, "WRITE reg 0x%02X: %02X %02X %02X %02X %02X", address, data[0], data[1], data[2], data[3], data[4]);
 
   this->enable();
   this->transfer_array(data.data(), data.size());
   this->disable();
 }
 
-uint32_t TMC5160::read_reg_(uint8_t address, bool log_raw) {
+uint32_t TMC5160::read_reg_(uint8_t address) {
   std::array<uint8_t, 5> request{static_cast<uint8_t>(address & 0x7F), 0, 0, 0, 0};
-
   std::array<uint8_t, 5> response{};
 
   this->enable();
@@ -53,17 +69,12 @@ uint32_t TMC5160::read_reg_(uint8_t address, bool log_raw) {
   this->transfer_array(response.data(), response.size());
   this->disable();
 
-  if (log_raw) {
-    ESP_LOGD(TAG, "READ reg 0x%02X response: %02X %02X %02X %02X %02X", address, response[0], response[1], response[2],
-             response[3], response[4]);
-  }
-
   return (uint32_t(response[1]) << 24) | (uint32_t(response[2]) << 16) | (uint32_t(response[3]) << 8) |
          uint32_t(response[4]);
 }
 
 void TMC5160::apply_motion_config_() {
-  const uint32_t vmax =
+  this->configured_vmax_ =
       static_cast<uint32_t>(std::min<float>(this->max_speed_ * VELOCITY_REG_PER_STEP_PER_S, MAX_VELOCITY));
   const uint32_t amax =
       static_cast<uint32_t>(std::min<float>(this->acceleration_ * ACCEL_REG_PER_STEP_PER_S2, MAX_ACCEL));
@@ -73,7 +84,7 @@ void TMC5160::apply_motion_config_() {
   this->write_reg_(REGISTER_V1, 0);
   this->write_reg_(REGISTER_A1, amax);
   this->write_reg_(REGISTER_AMAX, amax);
-  this->write_reg_(REGISTER_VMAX, vmax);
+  this->write_reg_(REGISTER_VMAX, this->configured_vmax_);
   this->write_reg_(REGISTER_DMAX, dmax);
   this->write_reg_(REGISTER_D1, dmax);
   this->write_reg_(REGISTER_VSTOP, VSTOP_NATIVE);
@@ -82,88 +93,43 @@ void TMC5160::apply_motion_config_() {
 void TMC5160::setup() {
   this->spi_setup();
 
-  ESP_LOGI(TAG, "Initializing TMC5160 using datasheet ramp-generator example");
-
-  // Clear latched status flags.
+  // Clear latched status flags and run the digital current scale at full
+  // scale (GLOBALSCALER=0 means 256/256); IRUN/IHOLD come from the config.
   this->write_reg_(REGISTER_GSTAT, 0x00000007);
+  this->write_reg_(REGISTER_GLOBALSCALER, 0);
+  this->write_reg_(REGISTER_CHOPCONF, CHOPCONF_DEFAULT);
 
-  // Configure SpreadCycle chopper.
-  // CHOPCONF (0x6C): TOFF=3, HSTRT=4, HEND=1, TBL=2.
-  this->write_reg_(0x6C, 0x000100C3);
+  const float hold = std::isnan(this->hold_current_) ? this->run_current_ : this->hold_current_;
+  this->write_reg_(REGISTER_IHOLD_IRUN, (uint32_t(this->iholddelay_) << 16) |
+                                            (this->current_scale_(this->run_current_) << 8) |
+                                            this->current_scale_(hold));
+  this->write_reg_(REGISTER_TPOWERDOWN, this->tpowerdown_);
 
-  // Current configuration from the datasheet example.
-  // WARNING: IRUN=31 is maximum scale; verify motor current and
-  // the breakout's sense-resistor configuration before using this.
-  // this->write_reg_(REGISTER_IHOLD_IRUN, 0x00060F07);
+  this->write_reg_(REGISTER_TPWMTHRS,
+                   static_cast<uint32_t>(std::lround(this->tpwm_threshold_ * VELOCITY_REG_PER_STEP_PER_S)));
+  this->write_reg_(REGISTER_GCONF, GCONF_PWM_MODE);
 
-  // Set current scale to approximately 1.4 A RMS.
-  this->write_reg_(0x0B, 115);  // GLOBALSCALER
+  this->apply_motion_config_();
+  this->write_reg_(REGISTER_RAMPMODE, RAMPMODE_POSITION);
 
-  // // IHOLDDELAY=6, IRUN=31, IHOLD=19.
-  // this->write_reg_(REGISTER_IHOLD_IRUN, 0x00061F13);
-
-  // // IHOLDDELAY=6, IRUN=31, IHOLD=10
-  // this->write_reg_(REGISTER_IHOLD_IRUN, 0x00060A1F);
-
-  // IHOLDDELAY=6, IRUN=31, IHOLD=5
-  this->write_reg_(REGISTER_IHOLD_IRUN, 0x00061F05);
-
-  // TPOWERDOWN = 10.
-  this->write_reg_(0x11, 0x0000000A);
-
-  // Enable StealthChop mode (EN_PWM_MODE=1).
-  this->write_reg_(REGISTER_GCONF, 0x00000004);
-
-  // TPWM_THRS = 500.
-  this->write_reg_(0x13, 0x000001F4);
-
-  // Initialize the internal ramp generator.
-  // this->write_reg_(REGISTER_A1, 1000);
-  // this->write_reg_(REGISTER_V1, 200000);  // 2x
-  // this->write_reg_(REGISTER_AMAX, 500);
-  // this->write_reg_(REGISTER_VMAX, 800000);  // 2x
-  // this->write_reg_(REGISTER_DMAX, 1100);
-  // this->write_reg_(REGISTER_D1, 2000);
-  // this->write_reg_(REGISTER_VSTOP, 10);
-
-  // Initialize the internal ramp generator.
-  this->write_reg_(REGISTER_A1, 10000);
-  this->write_reg_(REGISTER_V1, 200000);  // 2x
-  this->write_reg_(REGISTER_AMAX, 7000);
-  this->write_reg_(REGISTER_VMAX, 800000);  // 2x
-  this->write_reg_(REGISTER_DMAX, 7000);
-  this->write_reg_(REGISTER_D1, 10000);
-  this->write_reg_(REGISTER_VSTOP, 10);
-
-  // Positioning mode.
-  this->write_reg_(REGISTER_RAMPMODE, 0);
-
-  // Datasheet test: move to -51200 microsteps.
-  // -51200 as a signed 32-bit value is 0xFFFF3800.
-  // this->write_reg_(REGISTER_XTARGET, 0xFFFF3800);
-
-  // ESP_LOGI(TAG, "Sent XTARGET=-51200; checking ramp-generator registers");
-
-  ESP_LOGI(TAG,
-           "GCONF=%08" PRIX32 " CHOPCONF=%08" PRIX32 " RAMPMODE=%08" PRIX32 " VMAX=%08" PRIX32 " XTARGET=%08" PRIX32,
-           this->read_reg_(REGISTER_GCONF), this->read_reg_(0x6C), this->read_reg_(REGISTER_RAMPMODE),
-           this->read_reg_(REGISTER_VMAX), this->read_reg_(REGISTER_XTARGET));
-
-  // Keep ESPHome's software position bookkeeping separate from this
-  // raw-register test. Restore normal Stepper integration after testing.
+  // Start from where the carriage actually is, not from 0.
+  const uint32_t actual = this->read_reg_(REGISTER_XACTUAL);
+  this->current_position = static_cast<int32_t>(actual) >> 8;
+  this->written_target_ = this->current_position;
+  this->write_reg_(REGISTER_XTARGET, actual);
 }
 
 void TMC5160::loop() {
   if (this->target_position != this->written_target_) {
     this->written_target_ = this->target_position;
 
-    // Restore the configured speed before starting the next move.
+    // Restore the configured speed if stop_motion() had overridden it.
     this->write_reg_(REGISTER_VSTART, 0);
     this->write_reg_(REGISTER_VMAX, this->configured_vmax_);
 
     ESP_LOGD(TAG, "Target changed to %" PRId32 ", writing XTARGET", this->written_target_);
 
-    this->write_reg_(REGISTER_XTARGET, static_cast<uint32_t>(static_cast<int32_t>(this->written_target_)) * 256);
+    this->write_reg_(REGISTER_XTARGET, static_cast<uint32_t>(this->written_target_) * 256U);
   }
 
   const int32_t actual = static_cast<int32_t>(this->read_reg_(REGISTER_XACTUAL)) >> 8;
@@ -175,16 +141,15 @@ void TMC5160::loop() {
 
 void TMC5160::stop_motion() {
   // Snapshot the current hardware position for ESPHome bookkeeping.
-  const int32_t actual_raw = static_cast<int32_t>(this->read_reg_(REGISTER_XACTUAL));
-  const int32_t actual_steps = actual_raw >> 8;
+  const int32_t actual_steps = static_cast<int32_t>(this->read_reg_(REGISTER_XACTUAL)) >> 8;
 
   // Prevent loop() from rewriting the old target.
   this->current_position = actual_steps;
   this->target_position = actual_steps;
   this->written_target_ = actual_steps;
 
-  // TMC5160 datasheet: early ramp termination in positioning mode.
-  // Stop using AMAX/A1 rather than correcting toward the old target.
+  // Early ramp termination in positioning mode: stop with AMAX/DMAX by
+  // dropping the cruise velocity instead of chasing the old target.
   this->write_reg_(REGISTER_VSTART, 0);
   this->write_reg_(REGISTER_VMAX, 0);
 
@@ -198,14 +163,14 @@ void TMC5160::set_motor_enabled(bool enabled) {
   if (!enabled) {
     // Hold ramp generation and disable the chopper output stage.
     this->write_reg_(REGISTER_RAMPMODE, 3);
-    this->write_reg_(0x6C, 0x000100C0);  // CHOPCONF TOFF=0: outputs off
+    this->write_reg_(REGISTER_CHOPCONF, CHOPCONF_OUTPUTS_OFF);
     this->motor_enabled_ = false;
     ESP_LOGI(TAG, "Motor unlocked; driver outputs disabled");
     return;
   }
 
   // Restore the chopper output stage.
-  this->write_reg_(0x6C, 0x000100C3);
+  this->write_reg_(REGISTER_CHOPCONF, CHOPCONF_DEFAULT);
 
   // Resynchronize hardware coordinates so it won't chase an old target.
   const int32_t pos = this->current_position;
@@ -224,6 +189,9 @@ void TMC5160::set_motor_enabled(bool enabled) {
 void TMC5160::dump_config() {
   ESP_LOGCONFIG(TAG, "TMC5160:");
   LOG_STEPPER(this);
+  ESP_LOGCONFIG(TAG, "  Run current: %.2f A RMS, Hold current: %.2f A RMS", this->run_current_,
+                std::isnan(this->hold_current_) ? this->run_current_ : this->hold_current_);
+  ESP_LOGCONFIG(TAG, "  Sense resistor: %.4f ohms", this->rsense_);
 }
 
 }  // namespace esphome::tmc5160

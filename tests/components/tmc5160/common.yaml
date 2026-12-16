@@ -5,3 +5,9 @@ stepper:
     max_speed: 2000 steps/s
     acceleration: 10000 steps/s^2
     deceleration: 10000 steps/s^2
+    run_current: 0.84A
+    hold_current: 0.4A
+    rsense: 0.075ohm
+    iholddelay: 6
+    tpowerdown: 10
+    tpwm_threshold: 1.4
