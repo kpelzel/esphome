@@ -193,7 +193,13 @@ void AddressableLightTransformer::start() {
 }
 
 inline constexpr uint8_t subtract_scaled_difference(uint8_t a, uint8_t b, int32_t scale) {
-  return uint8_t(int32_t(a) - (((int32_t(a) - int32_t(b)) * scale) / 256));
+  // Round the scaled difference (half away from zero) instead of truncating. At the bottom of a
+  // ramp, truncation destroys the target's channel ratio: e.g. turning on (255, 130, 0, 0) from
+  // off made both channels truncate to 2 on the first tick, and the gamma stage's "keep a lit
+  // pixel lit" rule then treats the equal value as co-strongest and lights green for a few frames
+  // (a visible color flash before the true color ramps in).
+  const int32_t diff = int32_t(a) - int32_t(b);
+  return uint8_t(int32_t(a) - ((diff * scale + (diff >= 0 ? 128 : -128)) / 256));
 }
 
 optional<LightColorValues> AddressableLightTransformer::apply() {
