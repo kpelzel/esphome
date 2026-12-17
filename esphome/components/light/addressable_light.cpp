@@ -203,7 +203,10 @@ inline constexpr uint8_t subtract_scaled_difference(uint8_t a, uint8_t b, int32_
 }
 
 optional<LightColorValues> AddressableLightTransformer::apply() {
-  float smoothed_progress = LightTransformer::smoothed_progress(this->get_progress_());
+  // The float evaluation of the smoothing polynomial overshoots 1.0 by a couple of ulps near the end
+  // (cancellation in its +10 step); clamp the result so the interpolation never passes its endpoint
+  // (a uint cast of the result would wrap and the gamma table lookup would run out of bounds).
+  float smoothed_progress = std::min(LightTransformer::smoothed_progress(this->get_progress_()), 1.0f);
 
   // When running an output-buffer modifying effect, don't try to transition individual LEDs, but instead just fade the
   // LightColorValues. write_state() then picks up the change in brightness, and the color change is picked up by the
@@ -259,23 +262,25 @@ optional<LightColorValues> AddressableLightTransformer::apply() {
       }
     }
     if (this->uniform_start_is_uniform_) {
-      // All LEDs started at the same color: compute the interpolated value once and write it to
-      // every LED. No read-back, so each LED's stored byte advances through every gamma threshold
-      // as smoothed_progress crosses it, instead of stalling at 0 for low pre-gamma values.
+      // All LEDs started at the same color: interpolate at Q8 fixed point (value*256) and correct
+      // here, so progress below one 8-bit step keeps its true value instead of rounding every
+      // channel to the same coarse byte at the bottom of the ramp. The dark-pixel rule inside the
+      // correction then sees the target's real channel ratio, and each channel lights exactly when
+      // its own share of the target warrants it — once.
       //
       // Trade-off: any mid-transition writes to individual LEDs (e.g. from a user lambda) will be
       // overwritten on the next apply() here. The fallback path below would have respected them
       // via its read-back. Concurrent per-LED mutation during a transition isn't a pattern we
       // support, so this is acceptable.
-      // lerp(start, target, progress) via existing helper: target - (target-start)*(1-progress).
-      const Color &start = this->uniform_start_color_;
-      int32_t remaining = int32_t(256.f * (1.f - smoothed_progress));
-      uint8_t r = subtract_scaled_difference(this->target_color_.red, start.red, remaining);
-      uint8_t g = subtract_scaled_difference(this->target_color_.green, start.green, remaining);
-      uint8_t b = subtract_scaled_difference(this->target_color_.blue, start.blue, remaining);
-      uint8_t w = subtract_scaled_difference(this->target_color_.white, start.white, remaining);
+      uint32_t x_q16[4];
+      for (uint8_t i = 0; i < 4; i++) {
+        const float start = this->uniform_start_color_[i];
+        const float end = this->target_color_[i];
+        x_q16[i] = uint32_t(lrintf((start + (end - start) * smoothed_progress) * 65536.f));
+      }
+      const Color corrected = this->light_.correction_.color_correct_q16(x_q16);
       for (auto led : this->light_) {
-        led.set(Color{r, g, b, w});
+        led.set_raw(corrected);
       }
     } else {
       int32_t scale =

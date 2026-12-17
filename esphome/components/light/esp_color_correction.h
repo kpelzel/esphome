@@ -48,6 +48,10 @@ class ESPColorCorrection {
       res = this->correct_dark_pixel_(color);
     return Color(this->limit_(res.red), this->limit_(res.green), this->limit_(res.blue), this->limit_(res.white));
   }
+  /// The same pipeline as color_correct(), but for a linear value in Q16 fixed point (value*65536): the
+  /// extra bits keep a ramp's channel ratio true at its bottom, so a channel lights exactly when its own
+  /// share of the target warrants it — once, instead of early when equal rounding co-strengths it.
+  Color color_correct_q16(const uint32_t *x_q16) const;
   inline uint8_t color_correct_red(uint8_t red) const ESPHOME_ALWAYS_INLINE {
     return this->color_correct_channel(COLOR_CHANNEL_R, red);
   }
@@ -98,10 +102,15 @@ class ESPColorCorrection {
   }
   /// Forward gamma as the table's 16-bit level
   uint16_t gamma_level_(uint8_t value) const;
+  /// Forward gamma of a Q16 fixed-point linear value (linear*65536): the table's level, interpolated
+  /// between the two entries the value falls between
+  uint16_t gamma_level_q16_(uint32_t x_q16) const;
   /// Forward gamma rounded to uint8, where a low level becomes 0
   uint8_t gamma_round_(uint8_t value) const;
   /// The levels of a pixel whose channels all round to 0: 1 for its strongest channels, unless it is black
   Color correct_dark_pixel_(Color color) const;
+  /// The same rule for Q16 linear inputs; the extra bits carry the channels' true ratio to the rule
+  Color correct_dark_pixel_q16_(const uint32_t *x_q16) const;
   /// Forward gamma: read uint16 PROGMEM table, convert to uint8
   uint8_t gamma_correct_(uint8_t value) const;
   /// Reverse gamma and limit for one stored level
