@@ -247,40 +247,39 @@ optional<LightColorValues> AddressableLightTransformer::apply() {
     if (!this->uniform_start_scanned_) {
       this->uniform_start_scanned_ = true;
       if (this->light_.size() > 0) {
-        Color first = this->light_[0].get();
+        Color first = this->light_[0].get_raw();
         bool uniform = true;
         for (int32_t i = 1; i < this->light_.size(); i++) {
-          if (this->light_[i].get() != first) {
+          if (this->light_[i].get_raw() != first) {
             uniform = false;
             break;
           }
         }
         if (uniform) {
-          this->uniform_start_color_ = first;
+          this->uniform_start_raw_ = first;
           this->uniform_start_is_uniform_ = true;
         }
       }
     }
     if (this->uniform_start_is_uniform_) {
-      // All LEDs started at the same color: interpolate at Q8 fixed point (value*256) and correct
-      // here, so progress below one 8-bit step keeps its true value instead of rounding every
-      // channel to the same coarse byte at the bottom of the ramp. The dark-pixel rule inside the
-      // correction then sees the target's real channel ratio, and each channel lights exactly when
-      // its own share of the target warrants it — once.
+      // All LEDs started at the same raw bytes: interpolate those stored (already gamma-corrected)
+      // bytes rather than the linear color. Perceived brightness then moves evenly through the whole
+      // transition, instead of crawling invisibly at the bottom of the gamma curve while a linear
+      // ramp crosses its first few 1/255ths. Each channel's stored byte is monotonic between start
+      // and target, so it lights (or dims) exactly once, at the nearest byte to its true share.
       //
       // Trade-off: any mid-transition writes to individual LEDs (e.g. from a user lambda) will be
       // overwritten on the next apply() here. The fallback path below would have respected them
       // via its read-back. Concurrent per-LED mutation during a transition isn't a pattern we
       // support, so this is acceptable.
-      uint32_t x_q16[4];
+      const Color target_raw = this->light_.correction_.color_correct(this->target_color_);
+      Color out;
       for (uint8_t i = 0; i < 4; i++) {
-        const float start = this->uniform_start_color_[i];
-        const float end = this->target_color_[i];
-        x_q16[i] = uint32_t(lrintf((start + (end - start) * smoothed_progress) * 65536.f));
+        const float start = this->uniform_start_raw_[i];
+        out[i] = uint8_t(lrintf(start + (float(target_raw[i]) - start) * smoothed_progress));
       }
-      const Color corrected = this->light_.correction_.color_correct_q16(x_q16);
       for (auto led : this->light_) {
-        led.set_raw(corrected);
+        led.set_raw(out);
       }
     } else {
       int32_t scale =

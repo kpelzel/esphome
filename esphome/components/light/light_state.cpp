@@ -411,6 +411,9 @@ void LightState::stop_effect_() {
 void LightState::start_transition_(const LightColorValues &target, uint32_t length, bool set_remote_values) {
   this->transformer_ = this->output_->create_default_transition();
   this->transformer_->setup(this->current_values, target, length);
+
+  this->high_freq_.start();
+
   this->set_transformer_remote_values_(target, set_remote_values);
   // Enable loop while transition is active
   this->enable_loop();
@@ -447,6 +450,7 @@ void LightState::set_immediately_(const LightColorValues &target, bool set_remot
 void LightState::disable_loop_if_idle_() {
   // Only disable loop if both transformer and effect are inactive, and no pending writes
   if (this->transformer_ == nullptr && this->get_active_effect_() == nullptr && !this->next_write_) {
+    this->high_freq_.stop();
     this->disable_loop();
   }
 }
